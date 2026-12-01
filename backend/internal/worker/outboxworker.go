@@ -14,6 +14,8 @@ import (
 	"gorm.io/gorm"
 )
 
+// StartOutboxPoller 以 at-least-once 方式投递 outbox：成功后标记 sent 保留记录，
+// 失败按指数退避写回 retry_count/next_retry_at，不再直接删除。
 func StartOutboxPoller(db *gorm.DB, tmq *rabbitmq.TimelineMQ) {
 	if db == nil || tmq == nil {
 		log.Printf("Outbox poller disabled: timeline mq is not initialized")
@@ -24,7 +26,12 @@ func StartOutboxPoller(db *gorm.DB, tmq *rabbitmq.TimelineMQ) {
 		for {
 			var messages []video.OutboxMsg
 
-			err := db.Where("status = ?", "pending").Order("create_time ASC").Limit(100).Find(&messages).Error
+			now := time.Now()
+			err := db.Where("status = ?", "pending").
+				Where("next_retry_at IS NULL OR next_retry_at <= ?", now).
+				Order("create_time ASC").
+				Limit(100).
+				Find(&messages).Error
 
 			if err != nil || len(messages) == 0 {
 				time.Sleep(1 * time.Second)
@@ -33,19 +40,34 @@ func StartOutboxPoller(db *gorm.DB, tmq *rabbitmq.TimelineMQ) {
 
 			for _, msg := range messages {
 				err := tmq.PublishVideo(context.Background(), msg.VideoID, msg.CreateTime)
-
 				if err == nil {
-					if err := db.Delete(&msg).Error; err != nil {
-						log.Printf("删除 outbox 消息失败: id=%d, err=%v", msg.ID, err)
+					if err := db.Model(&video.OutboxMsg{}).Where("id = ?", msg.ID).
+						Updates(map[string]any{"status": "sent", "last_error": ""}).Error; err != nil {
+						log.Printf("outbox 标记 sent 失败: id=%d, err=%v", msg.ID, err)
 					}
-				} else {
-					log.Printf("投递MQ失败: VideoID: %d, err: %v", msg.VideoID, err)
+					continue
 				}
+
+				retryCount := msg.RetryCount + 1
+				backoff := time.Duration(1<<uint(min(retryCount, 6))) * time.Second
+				next := time.Now().Add(backoff)
+				if err := db.Model(&video.OutboxMsg{}).Where("id = ?", msg.ID).
+					Updates(map[string]any{
+						"retry_count":   retryCount,
+						"next_retry_at": next,
+						"last_error":    clip(err.Error(), 255),
+					}).Error; err != nil {
+					log.Printf("outbox 记录重试失败: id=%d, err=%v", msg.ID, err)
+				}
+				log.Printf("outbox 投递失败: id=%d video=%d retry=%d next=%s err=%v",
+					msg.ID, msg.VideoID, retryCount, next.Format(time.RFC3339), err)
 			}
 		}
 	}()
 }
 
+// StartConsumer 消费 timeline 事件写全局 ZSET。走统一重试/DLQ 语义，
+// 不再 Redis 失败就无限 Nack(true)。
 func StartConsumer(tmq *rabbitmq.TimelineMQ, queueName string, redisClient *rediscache.Client, rmq *rabbitmq.RabbitMQ) {
 	if tmq == nil || rmq == nil || rmq.Conn == nil {
 		log.Printf("Timeline consumer disabled: rabbitmq is not initialized")
@@ -56,64 +78,52 @@ func StartConsumer(tmq *rabbitmq.TimelineMQ, queueName string, redisClient *redi
 		return
 	}
 
+	handler := func(ctx context.Context, body []byte) error {
+		var event rabbitmq.TimelineEvent
+		if err := json.Unmarshal(body, &event); err != nil {
+			return Permanent(err)
+		}
+		if event.VideoID == 0 {
+			return nil
+		}
+		timelineKey := redisClient.Key("feed:global_timeline")
+		if err := redisClient.ZAdd(ctx, timelineKey, oredis.Z{
+			Score:  float64(event.CreateTime),
+			Member: fmt.Sprintf("%d", event.VideoID),
+		}); err != nil {
+			return err
+		}
+		_ = redisClient.ZRemRangeByRank(ctx, timelineKey, 0, -1001)
+		return nil
+	}
+
 	go func() {
 		for {
-			// 每次重连创建独立的 Channel，不与发布者共用
 			ch, err := rmq.NewChannel()
 			if err != nil {
 				log.Printf("Timeline consumer: 创建 Channel 失败: %v, 5秒后重试", err)
 				time.Sleep(5 * time.Second)
 				continue
 			}
-
 			if err := ch.Qos(10, 0, false); err != nil {
 				log.Printf("Timeline consumer: QoS 设置失败: %v", err)
 			}
 
-			msgs, err := ch.Consume(queueName, "", false, false, false, false, nil)
-			if err != nil {
-				log.Printf("Timeline consumer: 注册消费失败: %v, 5秒后重试", err)
-				ch.Close()
-				time.Sleep(5 * time.Second)
-				continue
-			}
-
 			log.Printf("Timeline consumer 已启动, queue=%s", queueName)
-
-			for msg := range msgs {
-				var event rabbitmq.TimelineEvent
-				if err := json.Unmarshal(msg.Body, &event); err != nil {
-					log.Printf("Timeline consumer: 反序列化失败: %v", err)
-					msg.Ack(false)
-					continue
-				}
-
-				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-				timelineKey := redisClient.Key("feed:global_timeline")
-				err = redisClient.ZAdd(ctx, timelineKey, oredis.Z{
-					Score:  float64(event.CreateTime),
-					Member: fmt.Sprintf("%d", event.VideoID),
-				})
-
-				if err != nil {
-					log.Printf("Timeline consumer: 写入Zset失败: %v", err)
-					msg.Nack(false, true)
-					cancel()
-					continue
-				}
-
-				if err := redisClient.ZRemRangeByRank(ctx, timelineKey, 0, -1001); err != nil {
-					log.Printf("Timeline consumer: ZRem失败: %v", err)
-				}
-
-				msg.Ack(false)
-				cancel()
-			}
-
-			// msgs channel 关闭说明 AMQP Channel 断开，关闭并重连
+			err = RunConsumer(context.Background(), ch, queueName, handler)
 			ch.Close()
-			log.Printf("Timeline consumer: Channel 断开, 5秒后重连...")
+			if err == nil {
+				err = fmt.Errorf("consumer stopped")
+			}
+			log.Printf("Timeline consumer 退出: %v, 5秒后重连...", err)
 			time.Sleep(5 * time.Second)
 		}
 	}()
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
 }

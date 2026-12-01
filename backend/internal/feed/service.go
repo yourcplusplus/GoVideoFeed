@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	rediscache "feedsystem_video_go/internal/middleware/redis"
+	"feedsystem_video_go/internal/observability"
 	"feedsystem_video_go/internal/video"
 	"fmt"
 	"log"
+	"math/rand/v2"
+	"sort"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/patrickmn/go-cache"
@@ -16,13 +18,22 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+const (
+	// 关注流缓存必须随发布尽快失效。HANDOFF 原定 60s+±10s，但 2026-12-01 实测
+	// S5 p95=69s（上限 70s），超过 p95≤60s 的验收线；因此基准降到 45s，
+	// 抖动仍为 ±10s，TTL 落在 35–55s，p95 留出余量。
+	defaultFollowingCacheTTL    = 45 * time.Second
+	defaultFollowingCacheJitter = 10 * time.Second
+)
+
 type FeedService struct {
-	repo         *FeedRepository
-	likeRepo     *video.LikeRepository
-	rediscache   *rediscache.Client
-	localcache   *cache.Cache
-	cacheTTL     time.Duration
-	requestGroup singleflight.Group
+	repo                 *FeedRepository
+	likeRepo             *video.LikeRepository
+	rediscache           *rediscache.Client
+	localcache           *cache.Cache
+	followingCacheTTL    time.Duration
+	followingCacheJitter time.Duration
+	requestGroup         singleflight.Group
 }
 
 type CachedFeedData struct {
@@ -30,18 +41,25 @@ type CachedFeedData struct {
 }
 
 func NewFeedService(repo *FeedRepository, likeRepo *video.LikeRepository, rediscache *rediscache.Client) *FeedService {
-	return &FeedService{repo: repo, likeRepo: likeRepo, rediscache: rediscache, localcache: cache.New(3*time.Second, 5*time.Second), cacheTTL: 24 * time.Hour}
+	return &FeedService{
+		repo:                 repo,
+		likeRepo:             likeRepo,
+		rediscache:           rediscache,
+		localcache:           cache.New(3*time.Second, 5*time.Second),
+		followingCacheTTL:    defaultFollowingCacheTTL,
+		followingCacheJitter: defaultFollowingCacheJitter,
+	}
 }
 
+const entityNegativeValue = "null"
+
 func (f *FeedService) GetVideoByIDs(ctx context.Context, videoIDs []uint) ([]*video.Video, error) {
-	// GetVideoByIDs 批量获取视频信息
-	// 采用 L1(本地缓存) -> L2(Redis) -> L3(MySQL) 三级架构
+	// L1 localcache -> L2 Redis -> L3 MySQL(批量 IN + singleflight + 30s 空值缓存)
 	if len(videoIDs) == 0 {
 		return []*video.Video{}, nil
 	}
 
-	videoMap := make(map[uint]*video.Video)
-	//L1:本地缓存
+	videoMap := make(map[uint]*video.Video, len(videoIDs))
 	var missedL1 []uint
 	for _, id := range videoIDs {
 		cacheKey := f.rediscache.Key("video:entity:%d", id)
@@ -49,100 +67,111 @@ func (f *FeedService) GetVideoByIDs(ctx context.Context, videoIDs []uint) ([]*vi
 			if v, found := f.localcache.Get(cacheKey); found {
 				if data, ok := v.(video.Video); ok {
 					videoMap[id] = &data
+					observability.CacheRequests.WithLabelValues("l1", "hit").Inc()
 					continue
 				}
 			}
 		}
-		// 记录未命中的 ID，准备进入下一级缓存
+		observability.CacheRequests.WithLabelValues("l1", "miss").Inc()
 		missedL1 = append(missedL1, id)
 	}
-
 	if len(missedL1) == 0 {
 		return buildOrderedResult(videoIDs, videoMap), nil
 	}
 
-	//L2:redis
 	var missedL2 []uint
-	if len(missedL1) > 0 {
-		cacheKeys := make([]string, len(missedL1))
-		for i, id := range missedL1 {
-			cacheKeys[i] = f.rediscache.Key("video:entity:%d", id)
-		}
-
-		cacheCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-		results, err := f.rediscache.MGet(cacheCtx, cacheKeys...)
-		cancel()
-
-		if err == nil {
-			for i, res := range results {
-				id := missedL1[i]
-				if res != nil {
-					if str, ok := res.(string); ok {
-						var v video.Video
-						if err := json.Unmarshal([]byte(str), &v); err == nil {
-							videoMap[id] = &v
-							// 回写更新 L1 本地缓存
-							if f.localcache != nil {
-								f.localcache.Set(cacheKeys[i], v, 5*time.Second)
-							}
-							continue
-						}
-					}
-				}
-				missedL2 = append(missedL2, id)
-			}
-		} else {
-			// 如果 Redis 挂了或者超时了，全部降级到 L3
-			missedL2 = missedL1
-			log.Printf("L2 Redis MGet 失败，全部降级到 MySQL: %v", err)
-		}
+	cacheKeys := make([]string, len(missedL1))
+	for i, id := range missedL1 {
+		cacheKeys[i] = f.rediscache.Key("video:entity:%d", id)
 	}
-
+	cacheCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	results, err := f.rediscache.MGet(cacheCtx, cacheKeys...)
+	cancel()
+	if err == nil {
+		for i, res := range results {
+			id := missedL1[i]
+			str, ok := res.(string)
+			if !ok || str == "" {
+				observability.CacheRequests.WithLabelValues("l2", "miss").Inc()
+				missedL2 = append(missedL2, id)
+				continue
+			}
+			if str == entityNegativeValue {
+				observability.CacheRequests.WithLabelValues("l2", "negative").Inc()
+				continue
+			}
+			var v video.Video
+			if err := json.Unmarshal([]byte(str), &v); err != nil {
+				observability.CacheRequests.WithLabelValues("l2", "miss").Inc()
+				missedL2 = append(missedL2, id)
+				continue
+			}
+			videoMap[id] = &v
+			if f.localcache != nil {
+				f.localcache.Set(cacheKeys[i], v, 5*time.Second)
+			}
+			observability.CacheRequests.WithLabelValues("l2", "hit").Inc()
+		}
+	} else {
+		missedL2 = missedL1
+		observability.DBDegraded.WithLabelValues("redis_mget").Inc()
+		log.Printf("L2 Redis MGet 失败，全部降级到 MySQL: %v", err)
+	}
 	if len(missedL2) == 0 {
 		return buildOrderedResult(videoIDs, videoMap), nil
 	}
 
-	//L3:MySQL
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	for _, id := range missedL2 {
-		wg.Add(1)
-		go func(videoID uint) {
-			defer wg.Done()
-			sfKey := f.rediscache.Key("sf:entity:%d", videoID)
-
-			v, err, _ := f.requestGroup.Do(sfKey, func() (interface{}, error) {
-				videoList, err := f.repo.GetByIDs(ctx, []uint{videoID})
-
-				if err != nil || len(videoList) == 0 {
-					return nil, err
+	sort.Slice(missedL2, func(i, j int) bool { return missedL2[i] < missedL2[j] })
+	sfKey := f.rediscache.Key("sf:entities:%v", missedL2)
+	v, err, _ := f.requestGroup.Do(sfKey, func() (any, error) {
+		dbCtx, dbCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer dbCancel()
+		videos, err := f.repo.GetByIDs(dbCtx, missedL2)
+		if err != nil {
+			observability.VideoQueryErrors.Inc()
+			return nil, err
+		}
+		found := make(map[uint]*video.Video, len(videos))
+		for _, vid := range videos {
+			found[vid.ID] = vid
+		}
+		for _, id := range missedL2 {
+			cacheKey := f.rediscache.Key("video:entity:%d", id)
+			if vid := found[id]; vid != nil {
+				if b, err := json.Marshal(vid); err == nil {
+					f.cacheEntityAsync(cacheKey, b, time.Hour)
 				}
-
-				safeCopy := *videoList[0]
-				cachekey := f.rediscache.Key("video:entity:%d", safeCopy.ID)
-				if b, err := json.Marshal(safeCopy); err == nil {
-					//异步回写redis
-					go func(k string, b []byte) {
-						setCtx, setCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-						defer setCancel()
-
-						f.rediscache.SetBytes(setCtx, k, b, time.Hour)
-					}(cachekey, b)
+				if f.localcache != nil {
+					f.localcache.Set(cacheKey, *vid, 5*time.Second)
 				}
-				return videoList[0], err
-			})
-
-			if err == nil && v != nil {
-				safeCopy := *(v.(*video.Video))
-				mu.Lock()
-				videoMap[id] = &safeCopy
-				mu.Unlock()
-				f.localcache.Set(f.rediscache.Key("video:entity:%d", safeCopy.ID), safeCopy, 5*time.Second)
+			} else {
+				// 30s 空值缓存：已删除 ID 不再每次打 DB
+				f.cacheEntityAsync(cacheKey, []byte(entityNegativeValue), 30*time.Second)
 			}
-		}(id)
+		}
+		return found, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	wg.Wait()
+	found := v.(map[uint]*video.Video)
+	for _, id := range missedL2 {
+		if vid := found[id]; vid != nil {
+			videoMap[id] = vid
+		}
+	}
+	if shortfall := len(missedL2) - len(found); shortfall > 0 {
+		observability.VideoShortfall.Add(float64(shortfall))
+	}
 	return buildOrderedResult(videoIDs, videoMap), nil
+}
+
+func (f *FeedService) cacheEntityAsync(key string, value []byte, ttl time.Duration) {
+	go func() {
+		setCtx, setCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer setCancel()
+		_ = f.rediscache.SetBytes(setCtx, key, value, ttl)
+	}()
 }
 
 // 查询最新视频 (冷热分离 + 游标分页)
@@ -359,69 +388,95 @@ func (f *FeedService) ListByFollowing(ctx context.Context, limit int, latestBefo
 		}
 		return resp, nil
 	}
-	var cacheKey string
 	if viewerAccountID != 0 && f.rediscache != nil {
 		before := int64(0)
 		if !latestBefore.IsZero() {
 			before = latestBefore.Unix()
 		}
-		cacheKey = f.rediscache.Key("feed:listByFollowing:limit=%d:accountID=%d:before=%d", limit, viewerAccountID, before)
-		cacheCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-		defer cancel()
+		cacheKey := f.rediscache.Key("feed:listByFollowing:limit=%d:accountID=%d:before=%d", limit, viewerAccountID, before)
+		return f.fillFollowingFeedCache(ctx, cacheKey, doListByFollowingFromDB)
+	}
+	return doListByFollowingFromDB()
+}
 
-		b, err := f.rediscache.GetBytes(cacheCtx, cacheKey)
-		if err == nil {
-			var cached ListByFollowingResponse
-			if err := json.Unmarshal(b, &cached); err == nil {
-				return cached, nil
-			}
-		} else if rediscache.IsMiss(err) { // 缓存未命中
-			lockKey := "lock:" + cacheKey
-			// 缓存未命中，尝试加锁
-			token, locked, _ := f.rediscache.Lock(cacheCtx, lockKey, 500*time.Millisecond)
-			if locked {
-				defer func() { _ = f.rediscache.Unlock(context.Background(), lockKey, token) }()
-				if b, err := f.rediscache.GetBytes(cacheCtx, cacheKey); err == nil {
-					var cached ListByFollowingResponse
-					if err := json.Unmarshal(b, &cached); err == nil {
-						return cached, nil
-					}
-				} else { // 缓存未命中，从数据库中查询
-					resp, err := doListByFollowingFromDB()
-					if err != nil {
-						return ListByFollowingResponse{}, err
-					}
-					if b, err := json.Marshal(resp); err == nil {
-						_ = f.rediscache.SetBytes(cacheCtx, cacheKey, b, f.cacheTTL)
-					}
-					return resp, nil
-				}
-			} else {
-				for i := 0; i < 5; i++ {
-					time.Sleep(20 * time.Millisecond)
-					if b, err := f.rediscache.GetBytes(cacheCtx, cacheKey); err == nil {
-						var cached ListByFollowingResponse
-						if err := json.Unmarshal(b, &cached); err == nil {
-							return cached, nil
-						}
-					}
-				}
-			}
-		}
+// fillFollowingFeedCache 读取关注流缓存，未命中时回源。
+// 进程内用 singleflight 合并并发回源，跨实例仍用 Redis 锁做尽力去重；
+// 缓存 TTL 带随机抖动，避免同一批 key 集中过期再次打穿 MySQL。
+func (f *FeedService) fillFollowingFeedCache(ctx context.Context, cacheKey string, load func() (ListByFollowingResponse, error)) (ListByFollowingResponse, error) {
+	if resp, ok := f.getFollowingFeedCache(ctx, cacheKey); ok {
+		return resp, nil
 	}
 
-	resp, err := doListByFollowingFromDB()
+	sfKey := "sf:following:" + cacheKey
+	v, err, _ := f.requestGroup.Do(sfKey, func() (any, error) {
+		// 等待 singleflight 期间可能已被其他请求回填
+		if resp, ok := f.getFollowingFeedCache(ctx, cacheKey); ok {
+			return resp, nil
+		}
+
+		lockKey := "lock:" + cacheKey
+		token, locked, lockErr := f.rediscache.Lock(ctx, lockKey, 2*time.Second)
+		if lockErr == nil && locked {
+			defer func() { _ = f.rediscache.Unlock(context.Background(), lockKey, token) }()
+			if resp, ok := f.getFollowingFeedCache(ctx, cacheKey); ok {
+				return resp, nil
+			}
+		}
+
+		resp, err := load()
+		if err != nil {
+			return nil, err
+		}
+		f.setFollowingFeedCache(ctx, cacheKey, resp)
+		return resp, nil
+	})
 	if err != nil {
 		return ListByFollowingResponse{}, err
 	}
-	if cacheKey != "" {
-		if b, err := json.Marshal(resp); err == nil {
-			cacheCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-			defer cancel()
-			_ = f.rediscache.SetBytes(cacheCtx, cacheKey, b, f.cacheTTL)
-		}
-	}
+	resp, _ := v.(ListByFollowingResponse)
 	return resp, nil
+}
+
+func (f *FeedService) getFollowingFeedCache(ctx context.Context, cacheKey string) (ListByFollowingResponse, bool) {
+	cacheCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+
+	b, err := f.rediscache.GetBytes(cacheCtx, cacheKey)
+	if err != nil {
+		return ListByFollowingResponse{}, false
+	}
+	var cached ListByFollowingResponse
+	if err := json.Unmarshal(b, &cached); err != nil {
+		return ListByFollowingResponse{}, false
+	}
+	return cached, true
+}
+
+func (f *FeedService) setFollowingFeedCache(ctx context.Context, cacheKey string, resp ListByFollowingResponse) {
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	cacheCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	_ = f.rediscache.SetBytes(cacheCtx, cacheKey, b, f.followingCacheTTLWithJitter())
+}
+
+// followingCacheTTLWithJitter 返回单条关注流缓存的 TTL：基准值 ± 抖动。
+func (f *FeedService) followingCacheTTLWithJitter() time.Duration {
+	ttl := f.followingCacheTTL
+	if ttl <= 0 {
+		ttl = defaultFollowingCacheTTL
+	}
+	jitter := f.followingCacheJitter
+	if jitter <= 0 {
+		return ttl
+	}
+	ttl += rand.N(2*jitter+1) - jitter
+	if ttl < time.Second {
+		return time.Second
+	}
+	return ttl
 }
 
 func (f *FeedService) ListByPopularity(ctx context.Context, limit int, reqAsOf int64, offset int, viewerAccountID uint, latestPopularity int64, latestBefore time.Time, latestIDBefore uint) (ListByPopularityResponse, error) {
@@ -442,11 +497,16 @@ func (f *FeedService) ListByPopularity(ctx context.Context, limit int, reqAsOf i
 		opCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
 		defer cancel()
 
-		exists, _ := f.rediscache.Exists(opCtx, dest)
-		if !exists {
-			_ = f.rediscache.ZUnionStore(opCtx, dest, keys, "SUM")
-			_ = f.rediscache.Expire(opCtx, dest, 2*time.Minute) // 给翻页留时间
-		}
+		// 同一分钟快照的合并只做一次，避免 60 个 ZSET 的 ZUnionStore 被并发重复执行。
+		sfKey := f.rediscache.Key("sf:hot:merge:%d", asOf.Unix())
+		_, _, _ = f.requestGroup.Do(sfKey, func() (any, error) {
+			exists, _ := f.rediscache.Exists(opCtx, dest)
+			if !exists {
+				_ = f.rediscache.ZUnionStore(opCtx, dest, keys, "SUM")
+				_ = f.rediscache.Expire(opCtx, dest, 2*time.Minute) // 给翻页留时间
+			}
+			return nil, nil
+		})
 
 		start := int64(offset)
 		stop := start + int64(limit) - 1

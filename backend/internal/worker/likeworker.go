@@ -4,12 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"feedsystem_video_go/internal/middleware/rabbitmq"
-	"feedsystem_video_go/internal/video"
-	"log"
 	"time"
 
+	"feedsystem_video_go/internal/middleware/rabbitmq"
+	"feedsystem_video_go/internal/video"
+
 	amqp "github.com/rabbitmq/amqp091-go"
+)
+
+const (
+	likeBatchSize  = 50
+	likeFlushEvery = 200 * time.Millisecond
 )
 
 type LikeWorker struct {
@@ -30,124 +35,85 @@ func (w *LikeWorker) Run(ctx context.Context) error {
 	if w.queue == "" {
 		return errors.New("queue is required")
 	}
-
-	deliveries, err := w.ch.Consume(
-		w.queue,
-		"",
-		false,
-		false,
-		false,
-		false,
-		nil,
-	)
-	if err != nil {
-		return err
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case d, ok := <-deliveries:
-			if !ok {
-				return errors.New("deliveries channel closed")
-			}
-			w.handleDelivery(ctx, d)
-		}
-	}
+	return RunBatchConsumer(ctx, w.ch, w.queue, likeBatchSize, likeFlushEvery, w.processBatch)
 }
 
-func (w *LikeWorker) handleDelivery(ctx context.Context, d amqp.Delivery) {
-	const maxRetries = 3
-	for i := 0; i <= maxRetries; i++ {
-		select {
-		case <-ctx.Done():
-			_ = d.Nack(false, true)
+// processBatch 把连续的 like 事件合成一次事务；遇到 unlike 先 flush，
+// 保证同一批内 like/unlike 的相对顺序不被并发打乱。
+func (w *LikeWorker) processBatch(ctx context.Context, ds []amqp.Delivery) []error {
+	results := make([]error, len(ds))
+	pending := make([]*video.Like, 0, len(ds))
+	pendingIdx := make([]int, 0, len(ds))
+
+	flush := func() {
+		if len(pending) == 0 {
 			return
-		default:
 		}
-		if err := w.process(ctx, d.Body); err != nil {
-			if i >= maxRetries {
-				log.Printf("like worker: 重试 %d 次后仍失败, 丢弃: %v", maxRetries, err)
-				_ = d.Ack(false)
-				return
+		likes := pending
+		indexes := pendingIdx
+		pending = make([]*video.Like, 0, len(ds))
+		pendingIdx = make([]int, 0, len(ds))
+
+		seenVideo := make(map[uint]bool, len(likes))
+		videoIDs := make([]uint, 0, len(likes))
+		for _, like := range likes {
+			if !seenVideo[like.VideoID] {
+				seenVideo[like.VideoID] = true
+				videoIDs = append(videoIDs, like.VideoID)
 			}
-			wait := time.Duration(1<<uint(i)) * time.Second
-			log.Printf("like worker: 处理失败, %v 后重试 (%d/%d): %v", wait, i+1, maxRetries, err)
-			time.Sleep(wait)
+		}
+		exists, err := w.videos.ExistingIDs(ctx, videoIDs)
+		if err != nil {
+			for _, i := range indexes {
+				results[i] = err
+			}
+			return
+		}
+
+		kept := make([]*video.Like, 0, len(likes))
+		keptIdx := make([]int, 0, len(indexes))
+		for j, like := range likes {
+			if exists[like.VideoID] {
+				kept = append(kept, like)
+				keptIdx = append(keptIdx, indexes[j])
+			}
+		}
+		if len(kept) == 0 {
+			return
+		}
+		if _, err := w.likes.ApplyLikesBatch(ctx, kept); err != nil {
+			for _, i := range keptIdx {
+				results[i] = err
+			}
+		}
+	}
+
+	for i, d := range ds {
+		var evt rabbitmq.LikeEvent
+		if err := json.Unmarshal(d.Body, &evt); err != nil {
+			results[i] = Permanent(err)
 			continue
 		}
-		_ = d.Ack(false)
-		return
+		if evt.UserID == 0 || evt.VideoID == 0 {
+			continue
+		}
+		switch evt.Action {
+		case "like":
+			pending = append(pending, &video.Like{
+				VideoID:   evt.VideoID,
+				AccountID: evt.UserID,
+				CreatedAt: time.Now(),
+			})
+			pendingIdx = append(pendingIdx, i)
+		case "unlike":
+			flush()
+			if _, err := w.likes.ApplyUnlike(ctx, evt.VideoID, evt.UserID); err != nil {
+				results[i] = err
+			}
+		default:
+			// 未知 action：Ack
+		}
 	}
-}
-
-func (w *LikeWorker) process(ctx context.Context, body []byte) error {
-	var evt rabbitmq.LikeEvent
-	if err := json.Unmarshal(body, &evt); err != nil {
-		// 解析事件失败，直接丢弃
-		return nil
-	}
-	if evt.UserID == 0 || evt.VideoID == 0 {
-		return nil
-	}
-
-	switch evt.Action {
-	case "like":
-		return w.applyLike(ctx, evt.UserID, evt.VideoID)
-	case "unlike":
-		return w.applyUnlike(ctx, evt.UserID, evt.VideoID)
-	default:
-		return nil
-	}
-}
-
-func (w *LikeWorker) applyLike(ctx context.Context, userID, videoID uint) error {
-	ok, err := w.videos.IsExist(ctx, videoID)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return nil
-	}
-
-	created, err := w.likes.LikeIgnoreDuplicate(ctx, &video.Like{
-		VideoID:   videoID,
-		AccountID: userID,
-		CreatedAt: time.Now(),
-	})
-	if err != nil {
-		return err
-	}
-	if !created {
-		return nil
-	}
-
-	if err := w.videos.ChangeLikesCount(ctx, videoID, 1); err != nil {
-		return err
-	}
-	return w.videos.ChangePopularity(ctx, videoID, 1)
-}
-
-func (w *LikeWorker) applyUnlike(ctx context.Context, userID, videoID uint) error {
-	ok, err := w.videos.IsExist(ctx, videoID)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return nil
-	}
-
-	deleted, err := w.likes.DeleteByVideoAndAccount(ctx, videoID, userID)
-	if err != nil {
-		return err
-	}
-	if !deleted {
-		return nil
-	}
-
-	if err := w.videos.ChangeLikesCount(ctx, videoID, -1); err != nil {
-		return err
-	}
-	return w.videos.ChangePopularity(ctx, videoID, -1)
+	flush()
+	return results
 }

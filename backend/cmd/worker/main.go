@@ -17,8 +17,8 @@ import (
 	"syscall"
 	"time"
 
-	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/joho/godotenv"
+	amqp "github.com/rabbitmq/amqp091-go"
 	"gorm.io/gorm"
 )
 
@@ -114,6 +114,9 @@ func main() {
 		sqlDB, err = db.NewDB(cfg.Database)
 		return err
 	})
+	if pool, err := sqlDB.DB(); err == nil {
+		observability.RegisterDBPool(pool)
+	}
 	defer db.CloseDB(sqlDB)
 
 	// 连接 Redis（用于流行度更新）
@@ -202,6 +205,7 @@ func main() {
 	}
 
 	// 等待退出信号
+	observability.RegisterMQStats(worker.ConsumerSnapshot)
 	<-ctx.Done()
 	log.Printf("Worker shutting down...")
 	time.Sleep(2 * time.Second) // 等待正在处理的消息完成
@@ -209,140 +213,17 @@ func main() {
 }
 
 func declareSocialTopology(ch *amqp.Channel) error {
-	if err := ch.ExchangeDeclare(
-		socialExchange,
-		"topic",
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-
-	q, err := ch.QueueDeclare(
-		socialQueue,
-		true,
-		false,
-		false,
-		false,
-		amqp.Table{"x-dead-letter-exchange": mqrabbit.DLXExchange},
-	)
-	if err != nil {
-		return err
-	}
-
-	if err := ch.QueueBind(
-		q.Name,
-		socialBindingKey,
-		socialExchange,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-	return nil
+	return mqrabbit.DeclareTopic(ch, socialExchange, socialQueue, socialBindingKey)
 }
 
 func declarePopularityTopology(ch *amqp.Channel) error {
-	if err := ch.ExchangeDeclare(
-		popularityExchange,
-		"topic",
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-
-	q, err := ch.QueueDeclare(
-		popularityQueue,
-		true,
-		false,
-		false,
-		false,
-		amqp.Table{"x-dead-letter-exchange": mqrabbit.DLXExchange},
-	)
-	if err != nil {
-		return err
-	}
-
-	return ch.QueueBind(
-		q.Name,
-		popularityBindingKey,
-		popularityExchange,
-		false,
-		nil,
-	)
+	return mqrabbit.DeclareTopic(ch, popularityExchange, popularityQueue, popularityBindingKey)
 }
 
 func declareLikeTopology(ch *amqp.Channel) error {
-	if err := ch.ExchangeDeclare(
-		likeExchange,
-		"topic",
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-
-	q, err := ch.QueueDeclare(
-		likeQueue,
-		true,
-		false,
-		false,
-		false,
-		amqp.Table{"x-dead-letter-exchange": mqrabbit.DLXExchange},
-	)
-	if err != nil {
-		return err
-	}
-
-	return ch.QueueBind(
-		q.Name,
-		likeBindingKey,
-		likeExchange,
-		false,
-		nil,
-	)
+	return mqrabbit.DeclareTopic(ch, likeExchange, likeQueue, likeBindingKey)
 }
 
 func declareCommentTopology(ch *amqp.Channel) error {
-	if err := ch.ExchangeDeclare(
-		commentExchange,
-		"topic",
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-
-	q, err := ch.QueueDeclare(
-		commentQueue,
-		true,
-		false,
-		false,
-		false,
-		amqp.Table{"x-dead-letter-exchange": mqrabbit.DLXExchange},
-	)
-	if err != nil {
-		return err
-	}
-
-	return ch.QueueBind(
-		q.Name,
-		commentBindingKey,
-		commentExchange,
-		false,
-		nil,
-	)
+	return mqrabbit.DeclareTopic(ch, commentExchange, commentQueue, commentBindingKey)
 }

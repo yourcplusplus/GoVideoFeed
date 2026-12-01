@@ -2,7 +2,12 @@
 backend/.run/
 data/
 .sisyphus/
-docs/
+# 保留 benchmark/fault-injection 报告；其余 docs 仍忽略
+docs/*
+!docs/*.md
+
+# benchmark secrets
+backend/bench/tokens.txt
 
 #
 # Binaries for programs and plugins

@@ -74,7 +74,10 @@ func DeclareTopic(ch *amqp.Channel, exchange string, queue string, bindingKey st
 		false,
 		false,
 		false,
-		amqp.Table{"x-dead-letter-exchange": DLXExchange},
+		amqp.Table{
+			"x-dead-letter-exchange":    DLXExchange,
+			"x-dead-letter-routing-key": queue,
+		},
 	)
 	if err != nil {
 		return err
@@ -91,6 +94,9 @@ func DeclareTopic(ch *amqp.Channel, exchange string, queue string, bindingKey st
 	}
 	if err := DeclareDLX(ch, queue); err != nil {
 		log.Printf("DLX declare failed for %s: %v", queue, err)
+	}
+	if err := DeclareRetryQueues(ch, queue); err != nil {
+		log.Printf("retry queues declare failed for %s: %v", queue, err)
 	}
 	return nil
 }

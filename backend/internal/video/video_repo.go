@@ -76,6 +76,24 @@ func (vr *VideoRepository) IsExist(ctx context.Context, id uint) (bool, error) {
 	return true, nil
 }
 
+// ExistingIDs 批量判断视频是否存在，供批量消费使用。
+func (vr *VideoRepository) ExistingIDs(ctx context.Context, ids []uint) (map[uint]bool, error) {
+	out := make(map[uint]bool, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var found []uint
+	if err := vr.db.WithContext(ctx).Model(&Video{}).
+		Where("id IN ?", ids).
+		Pluck("id", &found).Error; err != nil {
+		return nil, err
+	}
+	for _, id := range found {
+		out[id] = true
+	}
+	return out, nil
+}
+
 func (vr *VideoRepository) UpdatePopularity(ctx context.Context, id uint, change int64) error {
 	if err := vr.db.WithContext(ctx).Model(&Video{}).
 		Where("id = ?", id).

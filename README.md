@@ -2,6 +2,10 @@
 
 基于 Go + Vue 3 的短视频 Feed 系统，含账号、视频、点赞、评论、关注、Feed 流、私信、通知，支持 Redis 缓存、RabbitMQ 异步 Worker、分片上传、SSE 实时推送、Docker Compose 部署。
 
+> **本仓库改造（2026-12）**：在开源基座之上完成关注流缓存一致性、异步消息可靠性与读路径优化，并附固定数据集 + k6 的可复现压测。
+> 关注流发布可见 P95 54.2s（20/20）；20% 故障注入下 1000 条点赞事件无重复业务影响；1 万条积压恢复 3.82s；冷读 P99 1.22→0.99ms。
+> 细节与原始数据见 [`docs/benchmark.md`](docs/benchmark.md)、[`docs/fault-injection.md`](docs/fault-injection.md)、[`docs/design-fixes.md`](docs/design-fixes.md)。
+
 ## 更完整的视频 Feed 流系统项目
 
 [LeoninCS/GCFeed](https://github.com/LeoninCS/GCFeed) 是更为全面完整的视频 Feed 流系统项目，覆盖更丰富的业务能力与工程实践。

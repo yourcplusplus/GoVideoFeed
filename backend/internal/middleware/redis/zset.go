@@ -8,6 +8,36 @@ import (
 	redis "github.com/redis/go-redis/v9"
 )
 
+var incrementHotOnceScript = redis.NewScript(`
+if redis.call("SET", KEYS[1], "1", "NX", "EX", ARGV[1]) then
+  redis.call("ZINCRBY", KEYS[2], ARGV[2], ARGV[3])
+  redis.call("EXPIRE", KEYS[2], ARGV[4])
+  return 1
+end
+return 0
+`)
+
+// IncrementHotOnce 原子地做“事件去重 + ZINCRBY + 过期时间”。
+// 返回 false 表示该事件已处理过，调用方应直接 Ack。
+func (c *Client) IncrementHotOnce(ctx context.Context, dedupeKey, zsetKey, member string, change float64, dedupeTTL, zsetTTL time.Duration) (bool, error) {
+	if c == nil || c.rdb == nil {
+		return false, errors.New("redis client not initialized")
+	}
+	n, err := incrementHotOnceScript.Run(
+		ctx,
+		c.rdb,
+		[]string{dedupeKey, zsetKey},
+		dedupeTTL.Milliseconds(),
+		change,
+		member,
+		zsetTTL.Milliseconds(),
+	).Int()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
 func (c *Client) ZincrBy(ctx context.Context, key string, member string, score float64) error {
 	if c == nil || c.rdb == nil {
 		return nil
