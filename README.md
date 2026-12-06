@@ -201,7 +201,7 @@ sequenceDiagram
     participant R as Redis
 
     C->>A: POST /video/publish
-    A->>DB: BEGIN; INSERT videos; INSERT outbox_msgs(pending); INSERT tags; COMMIT
+    A->>DB: BEGIN，INSERT videos，INSERT outbox_msgs(pending)，INSERT tags，COMMIT
     A-->>C: 200
 
     loop 每 1s
@@ -210,7 +210,7 @@ sequenceDiagram
         alt 成功
             P->>DB: UPDATE outbox_msgs SET status='sent'
         else 失败
-            P->>DB: retry_count++; next_retry_at=指数退避; last_error
+            P->>DB: retry_count++，next_retry_at=指数退避，last_error
         end
     end
 
